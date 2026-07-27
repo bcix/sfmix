@@ -9,12 +9,21 @@ from typing import Any
 import httpx
 from django.conf import settings
 
+from .http_pool import get_with_retry, pooled_client
+
+# Split timeout: a short connect budget (fail fast if the TLS front-end is
+# unreachable) and a longer read budget (backend device/DB fetches can be slow).
+# The old flat 10s covered connect+handshake+read together, so a slow read ate
+# into the connect budget and vice versa.
+_TIMEOUT = httpx.Timeout(connect=5.0, read=15.0, write=10.0, pool=5.0)
+
 
 class LookingGlassClient:
     """Client for the Looking Glass REST API."""
 
     def __init__(self, base_url: str | None = None, timeout: float = 10.0):
         self.base_url = (base_url or getattr(settings, "IXP_LOOKING_GLASS_URL", "")).rstrip("/")
+        # Retained for API compatibility; the shared pooled client owns the real timeout.
         self.timeout = timeout
 
     def _get(self, path: str, token: str | None = None, params: dict[str, str] | None = None) -> Any:
@@ -32,10 +41,11 @@ class LookingGlassClient:
         if token:
             headers["Authorization"] = f"Bearer {token}"
 
-        with httpx.Client(timeout=self.timeout) as client:
-            resp = client.get(f"{self.base_url}{path}", headers=headers, params=params)
-            resp.raise_for_status()
-            return resp.json()
+        resp = get_with_retry(
+            pooled_client("lg", _TIMEOUT), f"{self.base_url}{path}", headers=headers, params=params
+        )
+        resp.raise_for_status()
+        return resp.json()
 
     def get_interfaces_status(self, token: str | None = None, asn: int | None = None) -> list[dict[str, Any]]:
         """Get interface status summary from all devices."""
@@ -166,7 +176,7 @@ class LookingGlassClient:
         if token:
             headers["Authorization"] = f"Bearer {token}"
         url = f"{self.base_url}/api/v1/nd-events/{event_id}/pcap"
-        with httpx.stream("GET", url, headers=headers, timeout=self.timeout) as resp:
+        with pooled_client("lg", _TIMEOUT).stream("GET", url, headers=headers) as resp:
             resp.raise_for_status()
             yield from resp.iter_bytes()
 

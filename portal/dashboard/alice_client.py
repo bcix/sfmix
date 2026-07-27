@@ -10,7 +10,13 @@ from typing import Any
 import httpx
 from django.conf import settings
 
+from .http_pool import get_with_retry, pooled_client
+
 logger = logging.getLogger(__name__)
+
+# Short connect budget + longer read budget (route-server neighbor dumps can be
+# large). See http_pool for why a pooled, kept-alive client matters.
+_TIMEOUT = httpx.Timeout(connect=5.0, read=15.0, write=10.0, pool=5.0)
 
 
 class AliceLGClient:
@@ -18,14 +24,14 @@ class AliceLGClient:
 
     def __init__(self, base_url: str | None = None, timeout: float = 10.0):
         self.base_url = (base_url or getattr(settings, "ALICE_LG_URL", "")).rstrip("/")
+        # Retained for API compatibility; the shared pooled client owns the real timeout.
         self.timeout = timeout
 
     def _get(self, path: str) -> Any:
         """Make a GET request to the Alice API."""
-        with httpx.Client(timeout=self.timeout) as client:
-            resp = client.get(f"{self.base_url}{path}")
-            resp.raise_for_status()
-            return resp.json()
+        resp = get_with_retry(pooled_client("alice", _TIMEOUT), f"{self.base_url}{path}")
+        resp.raise_for_status()
+        return resp.json()
 
     def get_routeservers(self) -> list[dict[str, Any]]:
         """List configured route servers.
@@ -40,9 +46,17 @@ class AliceLGClient:
 
         Returns list of neighbor dicts with 'address', 'asn', 'state',
         'routes_received', 'routes_accepted', 'routes_filtered', etc.
+
+        Alice-LG reports ``uptime`` as a Go ``time.Duration`` — an int64
+        count of nanoseconds — so we normalize it to whole seconds here,
+        at the single boundary every caller (and the devmock fixtures)
+        passes through.
         """
         data = self._get(f"/api/v1/routeservers/{rs_id}/neighbors")
-        return data.get("neighbors", [])
+        neighbors = data.get("neighbors", [])
+        for neighbor in neighbors:
+            neighbor["uptime"] = _uptime_ns_to_seconds(neighbor.get("uptime", 0))
+        return neighbors
 
     def get_all_neighbors(
         self, routeservers: list[dict[str, Any]] | None = None
@@ -81,6 +95,13 @@ class AliceLGClient:
         Returns a list of dicts, each augmented with 'rs_name' and 'rs_id'.
         """
         return [n for n in self.get_all_neighbors() if n.get("asn") == asn]
+
+
+def _uptime_ns_to_seconds(value: Any) -> int:
+    """Convert an Alice-LG ``uptime`` (Go time.Duration, nanoseconds) to seconds."""
+    if not isinstance(value, (int, float)):
+        return 0
+    return int(value // 1_000_000_000)
 
 
 def get_alice_client() -> AliceLGClient:

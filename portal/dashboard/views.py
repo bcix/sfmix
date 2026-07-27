@@ -17,6 +17,8 @@ from django.http import (
     StreamingHttpResponse,
 )
 from django.shortcuts import redirect, render
+from django.urls import reverse
+from django.utils.http import url_has_allowed_host_and_scheme, urlencode
 from django.utils.text import slugify
 from django.utils.timesince import timesince
 from django.utils.translation import gettext, ngettext
@@ -62,16 +64,51 @@ def _ip_in_trusted_networks(ip_str):
 # ── Auth views ──────────────────────────────────────────────────────
 
 def login_view(request):
+    """Kick straight into SSO — there's no interstitial page.
+
+    In local dev, SSO (Authentik) is unreachable, so we bounce to the dev-login
+    persona picker instead of the real OIDC flow.
+    """
     if request.user.is_authenticated:
         return redirect("/")
-    return render(request, "dashboard/login.html", {
-        "dev_login_enabled": getattr(settings, "DEV_LOGIN_ENABLED", False),
-    })
+    if getattr(settings, "DEV_LOGIN_ENABLED", False):
+        target = reverse("dev_login")
+    else:
+        target = reverse("oidc_authentication_init")
+    next_url = request.GET.get("next")
+    if next_url:
+        target = f"{target}?{urlencode({'next': next_url})}"
+    return redirect(target)
 
 
 def logout_view(request):
+    # Capture the OIDC id_token before clearing the session so we can also end
+    # the Authentik (IdP) session. Without this, /login/'s immediate SSO bounce
+    # would silently re-authenticate the user and "sign out" would appear to do
+    # nothing.
+    id_token = request.session.get("oidc_id_token")
+
+    # Land back on the page the user signed out from, if it's a safe same-origin
+    # path; otherwise the portal home. build_absolute_uri turns it into the
+    # post_logout_redirect_uri Authentik validates against its logout allow-list.
+    next_url = request.GET.get("next")
+    if not (next_url and url_has_allowed_host_and_scheme(
+        next_url, allowed_hosts={request.get_host()}, require_https=request.is_secure()
+    )):
+        next_url = "/"
+
     auth_logout(request)
-    return redirect("/login/")
+
+    end_session = getattr(settings, "OIDC_OP_END_SESSION_ENDPOINT", "")
+    dev = getattr(settings, "DEV_LOGIN_ENABLED", False)
+    # Dev-login uses a dummy token and has no real IdP to log out of.
+    if end_session and id_token and not dev:
+        params = {
+            "id_token_hint": id_token,
+            "post_logout_redirect_uri": request.build_absolute_uri(next_url),
+        }
+        return redirect(f"{end_session}?{urlencode(params)}")
+    return redirect(next_url)
 
 
 # ── Dashboard views ─────────────────────────────────────────────────

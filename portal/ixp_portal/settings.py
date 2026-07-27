@@ -161,10 +161,15 @@ AUTHENTICATION_BACKENDS = [
 if DEV_LOGIN_ENABLED:
     AUTHENTICATION_BACKENDS.append("django.contrib.auth.backends.ModelBackend")
 
-# Send unauthenticated users to the local login page (a safe public placeholder
-# with the SSO button — and the dev-login link in DEBUG), rather than bouncing
-# straight into the Authentik OIDC flow. This keeps gated pages usable in local
-# dev and gives prod a normal login landing instead of an auto-redirect.
+# Web sessions last 9 hours (a working day) rather than Django's 2-week
+# default, and the clock resets on each request so an active user is not
+# logged out mid-session.
+SESSION_COOKIE_AGE = 9 * 60 * 60  # 9 hours, in seconds
+SESSION_SAVE_EVERY_REQUEST = True
+
+# Send unauthenticated users to /login/, which immediately kicks off the SSO
+# flow (Authentik OIDC in prod, the dev-login persona picker in DEBUG) — there
+# is no interstitial landing page with a button.
 LOGIN_URL = "/login/"
 LOGIN_REDIRECT_URL = "/"
 LOGOUT_REDIRECT_URL = "/"
@@ -181,6 +186,10 @@ OIDC_OP_AUTHORIZATION_ENDPOINT = f"{_OIDC_BASE}/authorize/"
 OIDC_OP_TOKEN_ENDPOINT = f"{_OIDC_BASE}/token/"
 OIDC_OP_USER_ENDPOINT = f"{_OIDC_BASE}/userinfo/"
 OIDC_OP_JWKS_ENDPOINT = f"{_OIDC_ISSUER}/jwks/"
+# RP-initiated logout: ending the portal (Django) session alone leaves the
+# Authentik SSO session alive, so the next /login/ bounce silently re-authms
+# the user. Hitting this endpoint with the id_token also ends the IdP session.
+OIDC_OP_END_SESSION_ENDPOINT = f"{_OIDC_ISSUER}/end-session/"
 
 # Re-check OIDC claims every 15 minutes
 OIDC_RENEW_ID_TOKEN_EXPIRY_SECONDS = 900
